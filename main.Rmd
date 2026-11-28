@@ -1,0 +1,870 @@
+---
+title: "API Token Prices and Arena Coding Ratings"
+subtitle: "Data preparation, exploratory analysis, and regression modeling"
+author: "William Harris"
+date: "2026-10-20"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_width: 7
+    fig_height: 4.2
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    fig_width: 7
+    fig_height: 4.2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(dplyr)
+library(lme4)
+setwd("C:/Users/Billy/OneDrive/Documents/GitHub/AI-Price-and-coding-rating")
+```
+
+# Research objective
+
+This analysis investigates the association between API token prices and coding ratings on the Arena leaderboard. The practical objective is to understand how much information price provides about coding preference ratings when comparing language models for a small game-development team. In particular, we examine whether that relationship persists after accounting for model listing time and differences among developers.
+
+Arena coding rating is the response variable throughout the analysis. The primary price predictor is a weighted input/output token price, expressed in USD per million tokens and transformed using a base-2 logarithm. The unit of observation is a matched model entry, not an individual Arena vote or API request.
+
+The analysis progresses from data preparation and exploratory plots to ordinary linear regression, developer-level comparisons, and linear mixed-effects models (LMMs). The results are observational: they describe associations within the matched sample rather than establishing that paying more causes better coding performance. Arena ratings reflect comparative preferences, not a direct measurement of code correctness or performance on our own game-development tasks.
+
+All numerical interpretations below refer to the September 2026 snapshots and the accompanying knitted analysis. The code is retained so the results can be reproduced with those inputs.
+
+# Data preparation
+
+## Data sources and setup
+
+| Source | Snapshot | Role in the analysis |
+|:--|:--|:--|
+| Arena | September 25, 2026 | Coding ratings, rating uncertainty, vote counts, developer and license information |
+| OpenRouter | September 28, 2026 | Input/output token prices, listing timestamps and model specifications |
+
+The setup chunk loads the tidyverse, dplyr and lme4 and sets the local working directory. The two source CSV files are read using their original filenames. The packages `corrplot` and `car` are called by namespace later in the document.
+
+## Standardizing model identifiers
+
+The sources use different naming conventions. To match their records, `namecleaner()` converts names to lowercase, removes the initial namespace before a slash, and strips characters other than lowercase letters and digits. For example, `openai/gpt-4.1-mini` and `gpt-4.1-mini` both become `gpt41mini`.
+
+This is an exact match on normalized names, not a fuzzy match. Reasoning-effort suffixes and version digits are not deliberately removed. Original identifiers are retained for auditing because equal normalized names are not, by themselves, proof that two entries describe an identical model configuration.
+
+```{r normalize-model-names}
+namecleaner <- function(x) {
+  x %>%
+    str_to_lower() %>%
+    str_remove("^[^/]+/") %>%
+    # str_remove(":batch$") %>%
+    str_replace_all("[^a-z0-9]", "")
+}
+```
+
+## Importing and filtering prices
+
+OpenRouter's prices are reported in USD per token. The import pipeline excludes batch entries, the explicitly identified alternate reasoning configuration `openai/o3-mini-high`, and records whose prompt or completion prices are nonfinite or nonpositive. The positivity requirement also ensures that later logarithmic transformations are defined. The maximum completion-token column is renamed for convenience.
+
+The Arena category counts establish how many leaderboard entries are available in each task category before matching.
+
+```{r import-snapshots}
+rating_data <- read.csv("Arena_raw_2026-09-25.csv")
+price_data <- read.csv("OpenRouter_raw_2026-09-28.csv") %>%
+  mutate(
+    modelname = namecleaner(id),
+    is_batch = str_ends(id, ":batch")
+  ) %>%
+  filter(
+    id != "openai/o3-mini-high",
+    !is_batch,
+    is.finite(pricing.prompt),
+    is.finite(pricing.completion),
+    pricing.prompt > 0,
+    pricing.completion > 0
+  ) %>%
+  rename(tp.max_completion_tokens = top_provider.max_completion_tokens)
+# Exclude o3-mini-high as an alternate configuration of an included model.
+
+rating_data %>% count(category, sort = TRUE)
+```
+
+## Selecting the Arena coding category
+
+The standardized model name is added to the Arena data. Separate category-specific dataframes are retained for possible supplementary analyses; `coding_ratings` is the primary source used in this report. The coding category contains 404 entries in the supplied snapshot.
+
+```{r arena-categories}
+rating_data <- mutate(rating_data, modelname = namecleaner(model_name))
+overall_ratings <- rating_data %>% filter(category == "overall")
+english_ratings <- rating_data %>% filter(category == "english")
+non_english_ratings <- rating_data %>% filter(category == "non_english")
+math_ratings <- rating_data %>% filter(category == "math")
+coding_ratings <- rating_data %>% filter(category == "coding")
+lit_ratings <- rating_data %>% filter(category == "creative_writing")
+```
+
+## Inspecting the source data
+
+`glimpse()` provides a compact overview of row counts, columns, data types and example values. The Arena data contain 10,821 rows across categories, while the eligible OpenRouter pricing data contain 358 rows after filtering.
+
+```{r inspect-source-data}
+glimpse(rating_data)
+glimpse(price_data)
+```
+
+## Duplicate and missing-value checks
+
+The first checks count completely duplicated rows, then duplicated original and normalized model identifiers. It is appropriate for the same Arena model to appear in different categories; the important uniqueness check for this analysis is within the coding category and the eligible pricing data.
+
+```{r duplicate-checks}
+sum(duplicated(rating_data))
+sum(duplicated(price_data))
+sum(duplicated(price_data$id))
+sum(duplicated(coding_ratings$model_name))
+sum(duplicated(coding_ratings$modelname))
+sum(duplicated(price_data$modelname))
+```
+
+All of these duplicate counts are zero in the current run. This supports the use of a one-to-one join on standardized names.
+
+The missing-value checks below count `NA` cells in the coding and pricing datasets.
+
+```{r missing-value-checks}
+sum(is.na(coding_ratings))
+sum(is.na(price_data))
+```
+
+No `NA` values were found in the coding dataset, whereas the eligible pricing dataset contains 6,876 `NA` cells, many in supplementary metadata fields. Empty character strings are not counted by `is.na()`, so these checks do not detect every possible form of missing information.
+
+## Reducing the pricing metadata
+
+To make the pricing dataset more manageable, columns with more than 25% `NA` values are removed unless their names begin with `pricing`. A further list of columns considered unnecessary for the current analysis is then removed using `any_of()`, which tolerates names that are already absent. This retains a broader intermediate pricing dataset (`price_red`) for possible supplementary work.
+
+```{r reduce-pricing-columns}
+junkcols <- c(
+  "canonical_slug", "hugging_face_id", "supported_parameters",
+  "default_parameters", "supported_voices", "knowledge_cutoff",
+  "expiration_date", "links.details", "benchmarks.design_arena",
+  "pricing.overrides", "alias_target.name", "alias_target.slug",
+  "original_json"
+)
+price_red <- price_data[
+  , colMeans(is.na(price_data)) <= 0.25 |
+    grepl("^pricing", names(price_data))
+] %>%
+  select(-any_of(junkcols))
+glimpse(price_red)
+```
+
+## Matching coding ratings to prices
+
+An inner join retains only models with a normalized name present in both the eligible OpenRouter data and the Arena coding category. The `relationship = "one-to-one"` argument guards against unintended duplication during the join. The organization for `trinity-large-thinking` is assigned to Arcee AI as a targeted metadata correction.
+
+A separate join to overall Arena ratings is retained as `overall_merged`, but is not used in the coding regressions.
+
+```{r match-models}
+merged <- price_red %>%
+  inner_join(
+    coding_ratings,
+    by = "modelname",
+    relationship = "one-to-one"
+  ) %>%
+  mutate(
+    organization = if_else(
+      modelname == namecleaner("trinity-large-thinking"),
+      "Arcee AI",
+      organization
+    )
+  )
+overall_merged <- price_red %>%
+  inner_join(overall_ratings, by = "modelname")
+```
+
+# Analytical dataset and variable construction
+
+## Selecting analysis variables
+
+The main analysis dataframe, `merged_red`, retains model identifiers, developer, rating and uncertainty information, token prices, listing time, and selected model attributes.
+
+| Variable | Meaning |
+|:--|:--|
+| `rating` | Arena coding preference rating (response) |
+| `pricing.prompt`, `pricing.completion` | Input and output prices in USD per token |
+| `organization` | Model developer; grouping variable for the mixed models |
+| `created` | OpenRouter listing timestamp, in seconds since the Unix epoch |
+| `context_length` | Listed context capacity, in tokens |
+| `tp.max_completion_tokens` | Listed maximum completion capacity, in tokens |
+| `rating_lower`, `rating_upper`, `variance` | Arena rating uncertainty information, retained for later analysis |
+| `vote_count` | Number of Arena votes associated with the rating |
+| `license` | License category |
+| `id`, `model_name`, `modelname` | Original OpenRouter ID, original Arena name and normalized matching key |
+
+The `created` variable refers to the OpenRouter listing timestamp, not necessarily the model's original release date. The context and completion variables are capacity limits rather than measures of actual token consumption.
+
+## Constructing the price predictor
+
+First, input and output prices are multiplied by one million. We then define a mixed price assuming four input tokens for every output token:
+
+$$
+P_{\mathrm{mixed}} = \frac{4P_{\mathrm{input}} + P_{\mathrm{output}}}{5}.
+$$
+
+This is the price of one million total tokens under a fixed 80% input, 20% output mixture. It is a standardized pricing scenario, not an estimate of actual per-task expenditure. For example, input and output prices of \$1 and \$6 per million tokens yield a mixed price of \$2 per million total tokens.
+
+Both natural-log and base-2 transformations are retained. The primary predictor is
+
+$$x = \log_2(P_{\mathrm{mixed}}).$$
+
+A one-unit increase in $x$ corresponds to a doubling of price, making regression coefficients directly interpretable as rating-point differences per doubling. Logging also reduces the compression of low-priced observations in the raw price scale; it does not, on its own, guarantee that regression assumptions are satisfied.
+
+```{r construct-analysis-data}
+reduced_cols <- c("rating",
+  "pricing.prompt",
+  "pricing.completion",
+  "organization",
+  "rating_lower",
+  "rating_upper",
+  "variance",
+  "vote_count",
+  "context_length",
+  "tp.max_completion_tokens",
+  "license",
+  "created",
+  "id",
+  "model_name",
+  "modelname")
+merged_red <- merged %>%
+  select(all_of(reduced_cols)) %>%
+  mutate(
+    input_price = pricing.prompt * 1000000,
+    output_price = pricing.completion * 1000000
+  ) %>%
+  mutate(
+    mixed_price = ((4 * input_price + output_price) / 5),
+    ln_price = log(mixed_price),
+    log2_price = log2(mixed_price)
+  )
+```
+
+## Validating the analytical sample
+
+`stopifnot()` enforces the expected dimensions and basic integrity of the matched data. The checks require 92 rows, 92 distinct identifiers from each source, 21 developers, nonmissing and nonblank organization labels, finite log2 prices, and positive input/output prices. A failed check stops execution rather than allowing the document to continue with an unexpected sample.
+
+Passing these checks verifies the specified properties; it does not independently establish that every name match is semantically correct or that the exact set of model pairs has remained unchanged from an earlier version.
+
+```{r validate-matched-sample}
+stopifnot(
+  nrow(merged_red) == 92,
+  n_distinct(merged_red$id) == 92,
+  n_distinct(merged_red$model_name) == 92,
+  n_distinct(merged_red$organization) == 21,
+  !anyNA(merged_red$organization),
+  all(trimws(merged_red$organization) != ""),
+  all(is.finite(merged_red$log2_price)),
+  all(merged_red$input_price > 0),
+  all(merged_red$output_price > 0)
+)
+```
+
+## Exploratory correlation matrix
+
+The first overview of the analytical variables is a Pearson correlation matrix. The colors encode the direction and magnitude of pairwise linear association. `order = "AOE"` arranges variables according to the angular ordering of eigenvectors, helping visually group related variables.
+
+Listing time and coding rating show a strong positive relationship. Price, context capacity, maximum completion capacity and vote count are also included for comparison. These are marginal associations; they do not establish independent effects after adjustment for other variables.
+
+```{r correlation-matrix, fig.height=5, fig.width=7}
+corrplot::corrplot(cor(select(merged_red, c("log2_price", "created", "context_length",
+                             "tp.max_completion_tokens", "vote_count", "rating"))),
+                   method = "color",
+                   order = "AOE"
+                  )
+```
+
+## Exporting the model-matching audit
+
+Two CSV files record the matching results. `matched_models.csv` preserves both source identifiers, the normalized key and the snapshot dates. `unmatched_coding_models.csv` records coding entries that did not match the eligible pricing dataset. This second group may include models with OpenRouter entries that failed the eligibility filters; it is not necessarily a list of models absent from OpenRouter altogether.
+
+The files are written to the active working directory when this document is knitted.
+
+```{r export-match-audit}
+matched_models <- merged %>%
+  select(model_name, id, modelname) %>%
+  mutate(
+    arena_snapshot = as.Date("2026-09-25"),
+    openrouter_snapshot = as.Date("2026-09-28")
+  ) %>%
+  arrange(model_name)
+
+write.csv(
+  matched_models,
+  "matched_models.csv",
+  row.names = FALSE
+)
+
+unmatched_models <- coding_ratings %>%
+  anti_join(matched_models, by = "modelname") %>%
+  select(model_name, modelname, organization, rating) %>%
+  arrange(model_name)
+
+write.csv(
+  unmatched_models,
+  "unmatched_coding_models.csv",
+  row.names = FALSE
+)
+nrow(matched_models)
+nrow(unmatched_models)
+```
+
+The current analysis retains 92 of 404 Arena coding entries (approximately 22.8%), leaving 312 unmatched or excluded entries. The main findings therefore apply to the matched sample rather than automatically generalizing to the entire leaderboard.
+
+# Exploratory data analysis
+
+## Raw input and output prices
+
+The following histograms use the original per-token prices. Both distributions are strongly right-skewed: many models have low prices, and a smaller number occupy the expensive end of the sample.
+
+```{r raw-price-distributions, fig.show="hold", out.width="49%", fig.width=5, fig.height=3.7}
+hist(merged_red$pricing.prompt, breaks = 30)
+hist(merged_red$pricing.completion, breaks = 30)
+```
+
+The scatterplot compares the two price components directly. More expensive input prices generally accompany more expensive output prices, but the two prices are not interchangeable.
+
+```{r input-output-price-scatter}
+plot(merged_red$pricing.prompt, merged_red$pricing.completion)
+```
+
+## Rating and mixed-price distributions
+
+The rating histogram describes the response distribution. The raw and log2 mixed-price histograms illustrate how the logarithm spreads out the large concentration of lower-priced models. These are descriptions of the observed variables, not tests of the distribution of regression residuals.
+
+```{r rating-distribution}
+hist(merged_red$rating, breaks = 20)
+```
+
+```{r mixed-price-distributions, fig.show="hold", out.width="49%", fig.width=5, fig.height=3.7}
+hist(merged_red$mixed_price, breaks = 30)
+hist(merged_red$log2_price, breaks = 20)
+```
+
+## Developer representation
+
+Developers are not equally represented in the matched sample. The count plot shows which organizations contribute many model entries and which contribute only one or a few. This imbalance is relevant for the subsequent mixed-effects models, since organization-level estimates based on very small groups would otherwise be highly uncertain.
+
+```{r developer-counts, fig.height=5}
+ggplot(
+  merged_red %>%
+  count(organization, sort = TRUE),
+  aes(x = reorder(organization, n), y = n)
+) +
+  geom_col() +
+  coord_flip() +
+  theme_minimal() +
+  labs(
+    title = "Number of Models per Developer",
+    x = "Developer",
+    y = "Number of Models"
+  )
+```
+
+## Price and coding rating
+
+We next examine the association of input, output and mixed prices with coding rating. The first two scatterplots use natural logarithms of the raw per-token prices. The mixed-price scatterplot uses `log2_price`, matching the main regression specification. Changing the logarithm base or expressing price per million tokens rather than per token does not change the Pearson correlation of log price with rating.
+
+The fitted line in the mixed-price scatterplot represents an unadjusted ordinary least-squares relationship; the shaded band represents uncertainty in the estimated mean response, not a prediction interval for individual models.
+
+```{r input-output-rating-scatter, fig.show="hold", out.width="49%", fig.width=5, fig.height=3.7}
+plot(log(merged$pricing.prompt), merged$rating)
+plot(log(merged$pricing.completion), merged$rating)
+```
+
+```{r mixed-price-rating-scatter}
+ggplot(merged_red, aes(x = log2_price, y = rating)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = TRUE) +
+  theme_minimal() +
+  labs(
+    title = "Relationship Between Token Price and Coding Rating",
+    x = "Log2 mixed price",
+    y = "Arena coding rating"
+  )
+```
+
+```{r price-rating-correlations}
+merged_red %>%
+  summarise(
+    input_corr = cor(log2(input_price), rating),
+    output_corr = cor(log2(output_price), rating),
+    mixed_corr = cor(log2_price, rating)
+  )
+```
+
+The observed correlations between log price and rating are approximately 0.413 for input price, 0.456 for output price, and 0.439 for mixed price. All three are positive and moderate in magnitude. Output price has the largest observed correlation, but the difference has not been formally tested. It should not be interpreted as evidence that output pricing directly measures model quality.
+
+# Ordinary linear regression
+
+The ordinary least-squares models estimate how expected Arena coding rating varies with price and other numerical predictors. All active regressions treat rating as the response. Because the main price measure is logarithmic, its coefficient gives the estimated rating difference associated with a doubling of price, holding other included predictors constant.
+
+## Output-price regression
+
+The first regression isolates the output-price association as a supplementary analysis.
+
+```{r output-price-regression}
+model_completion <- lm(
+  rating ~ log2(output_price),
+  data = merged_red
+)
+
+summary(model_completion)
+```
+
+The estimated coefficient is 21.62 rating points per doubling of output price, with an in-sample $R^2$ of 0.208. The association is statistically significant under conventional ordinary least-squares assumptions, but most of the observed rating variation remains unexplained by output price alone.
+
+## Mixed-price-only regression
+
+The main unadjusted price regression uses the 4:1 mixed-price scenario rather than either token price in isolation.
+
+```{r mixed-price-regression}
+model_simple <- lm(
+  rating ~ log2_price,
+  data = merged_red
+)
+summary(model_simple)
+```
+
+The estimated slope is 22.46 rating points per doubling of mixed price. The model explains approximately 19.3% of the variation in observed ratings ($R^2 = 0.1925$).
+
+## Listing-time-only regression
+
+Newer OpenRouter listings tend to have higher ratings in the current sample. Listing time may also be related to price, so it is important to examine its explanatory contribution before interpreting the price association. Here the original numeric timestamp is used directly; its slope is in rating points per second.
+
+```{r listing-time-regression}
+# Time only
+model_time <- lm(
+  rating ~ created,
+  data = merged_red)
+summary(model_time)
+```
+
+Listing time alone explains approximately 71.4% of observed rating variation ($R^2 = 0.7143$), substantially more than mixed price alone. This is an association with listing time, not proof that newer models are intrinsically better under every circumstance.
+
+## Mixed price and listing time
+
+The combined regression estimates the price association while holding listing time constant.
+
+```{r price-time-regression}
+model_rating_and_time <- lm(
+  rating ~ created + log2_price,
+  data = merged_red)
+summary(model_rating_and_time)
+```
+
+The adjusted price coefficient is approximately 14.77 rating points per doubling, compared with 22.46 in the unadjusted model. The reduction indicates that the unadjusted association depends in part on the relationship among price, listing time and rating. The combined model explains approximately 79.5% of rating variation within the sample.
+
+## Comparing the nested regressions
+
+The time-only regression is nested within the price-and-time regression. `anova()` conducts a partial F-test of whether adding log2 price reduces residual variation beyond the time-only specification. The reported models use the same 92 observations.
+
+```{r nested-regression-comparison}
+anova(model_time, model_rating_and_time)
+```
+
+The partial F-statistic is 34.783, with a conventional p-value of approximately $6.53 \times 10^{-8}$. This provides evidence that price contributes explanatory information beyond listing time, conditional on the ordinary regression assumptions. Dependence among related models and other violations of those assumptions have not yet been fully investigated.
+
+## Extended models: context and completion capacity
+
+Two supplementary specifications incorporate context length and the maximum completion-token limit. The first excludes listing time; the second includes it. Both capacity measures are used in their original token units in these ordinary regressions.
+
+```{r capacity-regression}
+# Predicting price based on features (inactive exploratory specification)
+# model_mult_price <- lm(
+#   log2_price ~ rating + context_length + tp.max_completion_tokens,
+#   data = merged_red
+# )
+# summary(model_mult_price)
+
+# Predicting rating based on features
+model_mult_rating <- lm(
+  rating ~ log2_price + context_length + tp.max_completion_tokens,
+  data = merged_red
+)
+summary(model_mult_rating)
+```
+
+```{r capacity-time-regression}
+# Predicting rating based on features (listing time included)
+model_mult_rating_creationdate <- lm(
+  rating ~ log2_price + context_length + created + tp.max_completion_tokens,
+  data = merged_red
+)
+summary(model_mult_rating_creationdate)
+```
+
+Once listing time is included, the estimated price slope is 14.08 rating points per doubling. Neither capacity measure has a conventionally significant coefficient in that specification (p-values of approximately 0.268 and 0.226). The combined price-and-time model already achieves nearly the same in-sample fit as the extended model.
+
+| Ordinary regression specification | Price slope | In-sample $R^2$ | Adjusted $R^2$ |
+|:--|--:|--:|--:|
+| Output price only | 21.62 | 0.2078 | 0.1990 |
+| Mixed price only | 22.46 | 0.1925 | 0.1836 |
+| Listing time only | -- | 0.7143 | 0.7111 |
+| Mixed price and listing time | 14.77 | 0.7945 | 0.7899 |
+| Mixed price and capacities | 13.61 | 0.4325 | 0.4132 |
+| Mixed price, listing time and capacities | 14.08 | 0.7996 | 0.7904 |
+
+Price slopes are expressed in rating points per doubling of the price measure used in each model. The small gain in adjusted $R^2$ after including capacities suggests that the simpler price-and-time specification is a useful primary model. This table compares in-sample fit, not performance on held-out models.
+
+## Preliminary multicollinearity check
+
+The variance inflation factor (VIF) measures how much the variance of an estimated regression coefficient is inflated by linear relationships among predictors. For a predictor $X_k$, it is defined as $1/(1-R_k^2)$, where $R_k^2$ is obtained by regressing that predictor on the remaining predictors. Values near one indicate little inflation.
+
+```{r variance-inflation-factors}
+car::vif(model_mult_rating_creationdate) # No sign of high multicollinearity
+```
+
+The VIFs for the extended model range from approximately 1.13 to 1.78, providing no indication of substantial multicollinearity in this specification. This is a preliminary check only; residual linearity, constant variance, distributional assumptions, influential observations and dependence remain separate issues.
+
+# Developer-level exploration
+
+## Price and rating across all developers
+
+The next box plots compare the distributions of log2 mixed price and coding rating across organizations. Organizations are ordered by their mean value on the plotted variable. Because the group sizes differ, a box plot for a developer with one observation collapses to a single value and should not be interpreted as an estimated distribution.
+
+These comparisons motivate a model that explicitly accommodates developer-level differences. They do not themselves adjust for listing time or price.
+
+```{r developer-price-boxplots, fig.height=4.8}
+ggplot(merged_red, aes(x = reorder(organization, log2_price, FUN = mean),
+                       y = log2_price, fill = organization)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Price (log scale) Across Groups", x = "Firm",
+       y = "log2(mixed price)") +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    legend.position = "none")
+```
+
+```{r developer-rating-boxplots, fig.height=4.8}
+ggplot(merged_red, aes(x = reorder(organization, rating, FUN = mean),
+                       y = rating, fill = organization)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Rating Across Groups", x = "Firm",
+       y = "rating") +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    legend.position = "none")
+```
+
+## Developers with at least five matched models
+
+For supplementary exploration, we retain organizations with at least five entries in the matched dataset. This is a representation threshold, not a definition of major companies by market share or size. The restricted sample contains 67 models from seven developers. The main analysis continues to use all 92 models.
+
+The two plots below show price and rating separately, despite their shared display title. Neither quantity alone is a measure of cost-effectiveness.
+
+```{r restrict-exploratory-sample}
+merged_red_filtered <- merged_red %>%
+  group_by(organization) %>%
+  filter(n() >= 5) %>%
+  ungroup()
+```
+
+```{r restricted-price-boxplots, fig.height=4.5}
+ggplot(merged_red_filtered, aes(x = reorder(organization, log2_price, FUN = mean),
+                       y = log2_price, fill = organization)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Value Distribution Across Groups", x = "Firm",
+       y = "log2(mixed price (USD per 1M tokens))") +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    legend.position = "none")
+```
+
+```{r restricted-rating-boxplots, fig.height=4.5}
+ggplot(merged_red_filtered, aes(x = reorder(organization, rating, FUN = mean),
+                       y = rating, fill = organization)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Value Distribution Across Groups", x = "Firm",
+       y = "rating") +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    legend.position = "none")
+```
+
+# Linear mixed-effects models
+
+## Why introduce developer-level random effects?
+
+Ordinary linear regression treats observations as independent after conditioning on the included predictors. Models produced by the same developer, however, may share architectures, training procedures, pricing policies, and other unobserved characteristics. This motivates allowing their baseline ratings to differ systematically by developer.
+
+A **linear mixed-effects model** combines fixed effects (coefficients shared across the sample) with random effects (group-specific deviations). Here we use a random-intercept model, so each developer can have a different baseline rating while all developers share the same price and time slopes. This is not a Gaussian mixture model or a random-slope model.
+
+For model $i$ from developer $j$, the specification is
+
+$$
+Y_{ij} = \beta_0 + \beta_1 x_{ij} + \beta_2 t_{ij} + b_j + \varepsilon_{ij},
+$$
+
+where $Y_{ij}$ is the observed Arena coding rating, $x_{ij}$ is log2 mixed price, and $t_{ij}$ is standardized listing time. The model assumes
+
+$$
+b_j \sim N(0, \tau^2), \qquad
+\varepsilon_{ij} \sim N(0, \sigma^2),
+$$
+
+with independent developer effects, independent conditional residuals, and independence between these two components. The conventional random-intercept specification also assumes that the random developer effects are independent of the included predictors.
+
+- **Fixed effects:** $\beta_0$, $\beta_1$, and $\beta_2$ describe the overall intercept, price association, and time association.
+- **Random intercept:** $b_j$ is developer $j$'s deviation from the overall intercept. The conditional intercept for that developer is $\beta_0 + b_j$.
+- **Between-developer variance:** $\tau^2$ describes variation in these baseline deviations after accounting for the fixed predictors.
+- **Residual variance:** $\sigma^2$ describes remaining model-level variation around the conditional mean.
+
+In the R formula, `(1 | organization)` specifies a random intercept for each organization. It does not add a separate fixed coefficient for every developer, and it does not let the price slope vary by developer.
+
+### Partial pooling
+
+With separate regressions or unrestricted developer-specific intercepts, an organization represented by very few models can receive an unstable estimate. A random-intercept model instead estimates a shared distribution of developer deviations. Its conditional estimates are pulled toward the overall intercept, with greater shrinkage generally occurring for less informative groups. This compromise between treating all developers identically (complete pooling) and estimating them independently (no pooling) is called **partial pooling**.
+
+Partial pooling is particularly useful here because the 21 developer groups have unequal sample sizes, including several single-observation groups. It does not eliminate uncertainty, guarantee independent observations within model families, or correct every source of dependence.
+
+## Preparing the mixed-model data
+
+`model_data_unfiltered` is constructed from the full analytical dataframe. The organization variable is converted to a factor, listing time is converted to numeric and standardized, and three optional log-transformed predictors are retained for possible supplementary analysis.
+
+Standardized listing time is defined as
+
+$$
+t_{ij} = \frac{\mathrm{created}_{ij} - \overline{\mathrm{created}}}{s_{\mathrm{created}}}.
+$$
+
+A value of zero corresponds to the average listing timestamp in the full sample; a one-unit increase represents one sample standard deviation of listing time. This makes the coefficient easier to interpret and avoids working with very large Unix timestamps. Price is not standardized because its base-2 units already have a useful interpretation.
+
+The `log1p()` transformations of context length, maximum completion tokens, and vote count are retained but are not used by the current mixed models. The required variables are checked for missingness without dropping rows for missing optional predictors.
+
+```{r prepare-mixed-model-data}
+model_data_unfiltered <- merged_red %>%
+  mutate(
+    organization = factor(organization),
+
+    # OpenRouter listing timestamp
+    created_num = as.numeric(created),
+    created_z = as.numeric(scale(created_num)),
+
+    # Optional predictors for later analysis
+    log_context = log1p(context_length),
+    log_max_tokens = log1p(tp.max_completion_tokens),
+    log_votes = log1p(vote_count)
+  )
+
+stopifnot(
+  nrow(model_data_unfiltered) == 92,
+  !anyNA(model_data_unfiltered[
+    c("rating", "log2_price",
+      "created_z", "organization")
+  ])
+)
+```
+
+The restricted modeling dataset is derived from the already-prepared full sample. As a result, both datasets use the same centering and scaling of listing time. `droplevels()` removes factor levels for organizations no longer present.
+
+```{r prepare-restricted-model-data}
+# Create filtered dataset for supplementary analysis
+model_data_filtered <- model_data_unfiltered %>%
+  group_by(organization) %>%
+  filter(n() >= 5) %>%
+  ungroup() %>%
+  droplevels()
+```
+
+## Primary random-intercept model
+
+The main LMM uses all 92 models from 21 developers, with log2 mixed price and standardized listing time as fixed effects and a developer random intercept.
+
+`lmer()` fits the Gaussian linear mixed model. Setting `REML = TRUE` requests restricted maximum likelihood, which estimates variance components using information adjusted for the estimation of fixed effects. REML is commonly used for estimating variance components in a specified LMM. It is not a separate regression response or a validation score.
+
+```{r full-random-intercept-model}
+model_lmm_price_time <- lmer(
+  rating ~ log2_price + created_z +
+    (1 | organization),
+  data = model_data_unfiltered,
+  REML = TRUE
+)
+summary(model_lmm_price_time)
+```
+
+### Interpreting the model summary
+
+| Fixed effect | Estimate | Standard error | Interpretation |
+|:--|--:|--:|:--|
+| Intercept | 1394.635 | 9.361 | Expected rating at a mixed price of \$1 per million tokens and average listing time, with a zero developer deviation |
+| `log2_price` | 14.816 | 2.347 | Rating-point difference per price doubling at the same listing time and developer intercept |
+| `created_z` | 70.217 | 4.614 | Rating-point difference per one standard deviation later listing time, at the same price and developer intercept |
+
+For example, comparing two model entries from the same developer at the same listing time, one priced at \$0.50 and the other at \$1 per million mixed tokens, the model estimates a difference of approximately 14.8 rating points. The same estimated difference applies to \$1 versus \$2 because price is on a log2 scale. These are conditional model-based comparisons, not causal effects of changing the price of a model.
+
+The output also reports the random-effect and residual variances:
+
+| Component | Variance (rating points squared) | Standard deviation (rating points) |
+|:--|--:|--:|
+| Developer random intercept | 1184 | 34.41 |
+| Residual | 1207 | 34.74 |
+
+The developer random-intercept standard deviation indicates appreciable baseline heterogeneity after adjustment for the fixed predictors. The residual standard deviation describes the remaining conditional scatter of observed ratings. Under the fitted random-intercept model, the intraclass correlation is approximately
+
+$$
+\rho = \frac{\tau^2}{\tau^2 + \sigma^2}
+     = \frac{1184}{1184 + 1207} \approx 0.50.
+$$
+
+This is the model-implied correlation of two observations from the same developer, conditional on the fixed predictors, not the fraction of total unadjusted rating variance explained by organization.
+
+The `t value` column is the estimate divided by its standard error. Unlike `summary(lm(...))`, the default `lme4` LMM summary does not report denominator degrees of freedom or conventional fixed-effect p-values. Its reported t statistics should not automatically be interpreted using the ordinary linear regression t-test. The final correlation block describes correlations among estimated fixed-effect coefficients, not correlations among the original predictor variables.
+
+The fixed price coefficient is very close to that from the ordinary price-and-time regression (14.77), suggesting stability across these two specifications. This does not constitute a test of all mixed-model assumptions.
+
+## Restricted-sample sensitivity model
+
+The same fixed and random-effects specification is fitted to the subset of developers with at least five matched models. Keeping the formula and scaling identical makes the price slopes directly comparable. This is a sensitivity analysis of the sample restriction, not a train/test split or independent validation.
+
+```{r restricted-random-intercept-model}
+model_lmm_filtered <- lmer(
+  rating ~ log2_price + created_z +
+    (1 | organization),
+  data = model_data_filtered,
+  REML = TRUE
+)
+
+# summary(model_lmm_filtered)
+# Retain the restricted model for the sensitivity comparison below.
+```
+
+`fixef()` extracts the population-level fixed-effect coefficient estimates from each fitted LMM. The filtered model's full summary is intentionally not printed in the current workflow.
+
+```{r compare-fixed-effects}
+fixef(model_lmm_price_time)
+fixef(model_lmm_filtered)
+```
+
+| Sample | Models | Developers | Price coefficient |
+|:--|--:|--:|--:|
+| Full sample | 92 | 21 | 14.816 |
+| Restricted sample | 67 | 7 | 16.192 |
+
+The price association is similar in the two samples. Restricting the sample to better-represented developers increases the estimate by about 1.4 rating points per doubling of price. This comparison is descriptive: the two samples overlap, and `fixef()` by itself does not provide uncertainty estimates or a formal test of the difference. The full sample remains the primary analysis.
+
+# Within-between decomposition
+
+## Motivation
+
+The previous mixed model estimates a single price slope. However, a positive price-rating association may arise in two distinct ways:
+
+- **Within developers:** more expensive models from a particular developer may tend to receive higher ratings than cheaper models from that same developer.
+- **Between developers:** developers whose matched models are generally more expensive may tend to have higher ratings than developers whose matched models are generally cheaper.
+
+These are different questions. A single random-intercept price slope does not explicitly separate them. We therefore decompose log2 mixed price into a developer mean and a model-specific deviation from that mean. This is often called a within-between or Mundlak-style specification for the price predictor.
+
+## Constructing the two price components
+
+Let $x_{ij}=\log_2(P_{ij})$ and let $n_j$ be the number of matched models from developer $j$. Define
+
+$$
+\bar{x}_j = \frac{1}{n_j}\sum_{i=1}^{n_j}x_{ij},
+\qquad
+x_{ij}^{\mathrm{within}} = x_{ij} - \bar{x}_j.
+$$
+
+In the code, `price_between` is $\bar{x}_j$ and `price_within` is $x_{ij}^{\mathrm{within}}$. The first is constant within each organization; the second varies among models within that organization. Together, they reconstruct the original log2 price:
+
+$$x_{ij}=\bar{x}_j + x_{ij}^{\mathrm{within}}.$$
+
+Because the mean is computed on the log scale, $2^{\bar{x}_j}$ is the geometric mean mixed price among that developer's **matched** models, not its arithmetic mean or the average price across its entire catalog.
+
+For illustration, suppose a developer has three matched models with mixed prices of \$0.50, \$1 and \$2 per million tokens:
+
+| Model | Mixed price | Log2 price | `price_between` | `price_within` |
+|:--|--:|--:|--:|--:|
+| A | \$0.50 | -1 | 0 | -1 |
+| B | \$1.00 | 0 | 0 | 0 |
+| C | \$2.00 | 1 | 0 | 1 |
+
+Here the geometric mean price is \$1, so the group mean on the log2 scale is zero. A singleton developer has `price_within = 0`; it contributes no direct within-developer price contrast, but it remains informative about between-developer and other model components.
+
+```{r decompose-price}
+model_data_unfiltered <- model_data_unfiltered %>%
+  group_by(organization) %>%
+  mutate(
+    price_between = mean(log2_price),
+    price_within = log2_price - price_between
+  ) %>%
+  ungroup()
+```
+
+## Fitting the within-between mixed model
+
+The new specification retains the developer random intercept and standardized listing time, but replaces the single log2 price predictor with its two components:
+
+$$
+\begin{aligned}
+Y_{ij} = {} & \beta_0 + \beta_W(x_{ij}-\bar{x}_j)
+             + \beta_B\bar{x}_j \\
+           & + \beta_T t_{ij} + b_j + \varepsilon_{ij}.
+\end{aligned}
+$$
+
+The original `log2_price` is not included alongside both components, because their sum equals that original predictor and would introduce exact linear dependence. Including the group mean also allows the model to account for association between developers' average price and their baseline ratings; listing time is still included as a single shared predictor, not decomposed into within- and between-developer terms.
+
+```{r within-between-mixed-model}
+model_lmm_within_between <- lmer(
+  rating ~ price_within +
+    price_between +
+    created_z +
+    (1 | organization),
+  data = model_data_unfiltered,
+  REML = TRUE
+)
+
+summary(model_lmm_within_between)
+```
+
+## Interpreting the within-between results
+
+| Fixed effect | Estimate | Standard error |
+|:--|--:|--:|
+| Intercept | 1396.439 | 10.842 |
+| Within-developer price | 14.459 | 2.546 |
+| Between-developer price | 16.921 | 6.148 |
+| Standardized listing time | 70.249 | 4.648 |
+
+**Within-developer association.** A one-unit difference in `price_within` corresponds to a twofold price difference among models from the same developer. At equal listing time, the more expensive model is estimated to have a rating 14.46 points higher on average. The developer random intercept and developer-average price are the same for this comparison.
+
+**Between-developer association.** A one-unit difference in `price_between` corresponds to a doubling of developers' geometric mean mixed prices. Comparing developers at the same listing time and the same relative position within their respective price distributions (for example, each at its own geometric mean), the estimated average rating difference is 16.92 points, marginal over the developer random deviations. This is a comparison of group-level price differences in the matched sample, not the effect of raising every model's price within a developer.
+
+Both estimated associations are positive. The between-developer coefficient has substantially greater uncertainty than the within-developer coefficient, which is unsurprising given that between-developer variation is informed by only 21 groups. The larger point estimate does not establish that the between-developer association is statistically stronger. Assessing that difference would require a contrast using the joint uncertainty of the two coefficient estimates.
+
+The intercept is the expected rating for a developer whose geometric mean mixed price is \$1, for a model priced at that developer's mean and listed at the sample-average time, with a zero random deviation. The developer random-intercept standard deviation is now 35.31 rating points and the residual standard deviation is 34.78 rating points.
+
+## Relating the two mixed-model specifications
+
+| Model | Price coefficient(s) | Listing-time coefficient | Developer SD | Residual SD |
+|:--|:--|--:|--:|--:|
+| Full random-intercept LMM | 14.816 | 70.217 | 34.41 | 34.74 |
+| Within-between LMM | Within: 14.459; between: 16.921 | 70.249 | 35.31 | 34.78 |
+
+Both models use all 92 observations across 21 developers. Their price and listing-time results are broadly consistent, while the decomposition makes the level of the price association explicit. The REML criteria printed by the two summaries (925.4 and 919.7) should not be used for a formal comparison of these different fixed-effect specifications: REML likelihoods are not directly comparable when fixed effects differ. A likelihood-ratio comparison of nested fixed-effect specifications would require maximum-likelihood fits to the same observations; that comparison has not been performed here.
+
+# Summary and scope of the current results
+
+The main empirical finding is a positive association between API mixed token price and Arena coding rating that persists after adjustment for listing time and developer-level baseline differences. The unadjusted price slope is approximately 22.5 points per doubling, while the time-adjusted and developer-adjusted estimates are approximately 15 points. The within-between model indicates that this association is present both among models within developers and across developer-average prices.
+
+Listing time accounts for considerably more in-sample rating variation than price alone. Context and maximum completion-token capacity add relatively little explanatory information to the ordinary price-and-time regression in the current sample. The restricted-developer mixed model produces a similar estimated price slope to the full model.
+
+These results are preliminary and should be interpreted in light of the analytical scope:
+
+- The sample consists of 92 exact normalized-name matches from two dated snapshots. Unmatched entries, reasoning variants, and model availability may limit generalizability.
+- The price measure assumes a fixed 4:1 input/output token ratio and does not incorporate actual usage, caching, reasoning-token consumption, retries or other costs.
+- Listing time is an OpenRouter timestamp rather than a verified model release date.
+- Arena coding ratings are preference estimates with differing uncertainty. The current regressions treat their reported point estimates as observed responses; rating uncertainty is retained in the data but has not yet been incorporated into the likelihood.
+- Developer random intercepts accommodate one source of clustering, but related model versions and shared evaluations may create additional dependence. Random slopes, nonlinear relationships, residual diagnostics and out-of-sample performance have not been assessed in this report.
+
+Accordingly, these estimates describe conditional associations within the matched data and do not establish causal effects or validated predictions for unseen models.

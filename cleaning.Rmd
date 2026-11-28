@@ -44,13 +44,9 @@ price_data <- read.csv("OpenRouter_raw_2026-09-28.csv") %>%
 rating_data %>% count(category, sort=TRUE)
 ```
 
-```{r}
 
-rating_data <- mutate(rating_data, modelname = namecleaner(model_name))
-price_data <- mutate(price_data,modelname = namecleaner(id), is_batch = str_ends(id, ":batch"))
-```
-Batch models may not be included when doing actual modeling. 
 ```{r}
+rating_data <- mutate(rating_data, modelname = namecleaner(model_name))
 overall_ratings <- rating_data %>% filter(category == "overall")
 english_ratings <- rating_data %>% filter(category == "english")
 non_english_ratings <- rating_data %>% filter(category == "non_english")
@@ -60,8 +56,8 @@ lit_ratings <- rating_data %>% filter(category == "creative_writing")
 ```
 I split each rating category into its own dataframe, but if it becomes necessary in the future they can be joined by model name if need be.
 ```{r}
-head(rating_data, 5)
-head(price_data,5)
+glimpse(rating_data)
+glimpse(price_data)
 ```
 
 ```{r}
@@ -75,7 +71,7 @@ sum(duplicated(price_data$modelname))
 ```
 There are no duplicate values in either dataset, and there are no duplicate models in the overall category. 
 ```{r}
-sum(is.na(overall_ratings))
+sum(is.na(coding_ratings))
 sum(is.na(price_data))
 ```
 There are a great deal of columns in price_data that have a bunch of empty entries.
@@ -86,8 +82,8 @@ junkcols <- c("canonical_slug", "hugging_face_id", "supported_parameters",
                     "default_parameters", "supported_voices", "knowledge_cutoff", 
                     "expiration_date", "links.details", "benchmarks.design_arena", "pricing.overrides",
               "alias_target.name", "alias_target.slug","original_json")
-price_red <- price_data[, colMeans(is.na(price_data)) <= 0.25 | grepl("^pricing", names(price_data))] %>% select(-all_of(junkcols))
-price_red
+price_red <- price_data[, colMeans(is.na(price_data)) <= 0.25 | grepl("^pricing", names(price_data))] %>% select(-any_of(junkcols))
+glimpse(price_red)
 ```
 
 ```{r}
@@ -123,6 +119,21 @@ reduced_cols <- c("rating",
   "modelname")
 merged_red <- merged %>% select(all_of(reduced_cols)) %>% mutate(input_price = pricing.prompt*1000000, output_price = pricing.completion*1000000) %>% mutate(mixed_price = ((4*input_price + output_price)/5), ln_price = log(mixed_price), log2_price = log2(mixed_price))
 
+#===============Validation Checklist===============
+stopifnot(
+  nrow(merged_red) == 92,
+  n_distinct(merged_red$id) == 92,
+  n_distinct(merged_red$model_name) == 92,
+  n_distinct(merged_red$organization) == 21,
+  !anyNA(merged_red$organization),
+  all(trimws(merged_red$organization) != ""),
+  all(is.finite(merged_red$log2_price)),
+  all(merged_red$input_price > 0),
+  all(merged_red$output_price > 0)
+)
+#==================================================
+
+
 corrplot::corrplot(cor(select(merged_red, c("log2_price", "created", "context_length", 
                              "tp.max_completion_tokens", "vote_count", "rating"))),
                    method="color",
@@ -156,16 +167,32 @@ write.csv(
   "unmatched_coding_models.csv",
   row.names = FALSE
 )
+nrow(matched_models)
+nrow(unmatched_models)
 ```
 
 
 ```{r}
 hist(merged_red$pricing.prompt,breaks=30)
 hist(merged_red$pricing.completion, breaks=30)
-plot(merged_red$pricing.prompt, merged$pricing.completion)
+plot(merged_red$pricing.prompt, merged_red$pricing.completion)
 hist(merged_red$rating, breaks = 20)
 hist(merged_red$mixed_price, breaks = 30)
 hist(merged_red$log2_price, breaks = 20)
+
+ggplot(
+  merged_red %>%
+  count(organization, sort = TRUE),
+  aes(x = reorder(organization, n), y = n)
+) +
+  geom_col() +
+  coord_flip() +
+  theme_minimal() +
+  labs(
+    title = "Number of Models per Developer",
+    x = "Developer",
+    y = "Number of Models"
+  )
 ```
 Most models are rather cheap. A few are pricier. Does organization and license
 influence these trends?
@@ -181,7 +208,12 @@ ggplot(merged_red, aes(x = log2_price, y = rating)) +
     x = "Log2 mixed price",
     y = "Arena coding rating"
   )
-
+merged_red %>%
+  summarise(
+    input_corr = cor(log2(input_price), rating),
+    output_corr = cor(log2(output_price), rating),
+    mixed_corr = cor(log2_price, rating)
+  )
 ```
 There appears to be a positive correlation between pricing and rating. 
 Completion price appears more correlated with rating than prompt price,
@@ -190,10 +222,12 @@ response of the LLM.
 
 Let's see if it holds up in simple regression. 
 ```{r}
-model_completion <- lm(log(pricing.completion) ~ rating, data= merged)
+model_completion <- lm(
+  rating ~ log2(output_price),
+  data = merged_red
+)
+
 summary(model_completion)
-
-
 ```
 The correlation is not very strong, but it is positive and highly significant. 
 
@@ -233,7 +267,7 @@ summary(model_mult_rating)
 print("====================================================")
 #Predicting rating based on features (creation included)
 model_mult_rating_creationdate <- lm(rating ~ log2_price + context_length + created + tp.max_completion_tokens, data = merged_red)
-summary(model_mult_rating)
+summary(model_mult_rating_creationdate)
 ```
 (WIP) Let's do some assumption checks and other model statistics:
 ```{r}
@@ -249,7 +283,7 @@ ggplot(merged_red, aes(x = reorder(organization, log2_price, FUN = mean),
                        y = log2_price, fill = organization)) +
   geom_boxplot() +
   theme_minimal() +
-  labs(title = "Value Distribution Across Groups", x = "Firm", 
+  labs(title = "Price (log scale) Across Groups", x = "Firm", 
        y = "log2(mixed price)") +
   theme(
     axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
@@ -259,7 +293,7 @@ ggplot(merged_red, aes(x = reorder(organization, rating, FUN = mean),
                        y = rating, fill = organization)) +
   geom_boxplot() +
   theme_minimal() +
-  labs(title = "Value Distribution Across Groups", x = "Firm", 
+  labs(title = "Rating Across Groups", x = "Firm", 
        y = "rating") +
   theme(
     axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
@@ -293,91 +327,82 @@ ggplot(merged_red_filtered, aes(x = reorder(organization, rating, FUN = mean),
     axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
     legend.position = "none")
 ```
-Let's make a GMM with both the filtered and unfiltered datasets.
+Let's make a linear mixed model with both the filtered and unfiltered datasets.
 ```{r}
-
 model_data_unfiltered <- merged_red %>%
   mutate(
     organization = factor(organization),
 
-    # Transform heavily right-skewed variables
+    # OpenRouter listing timestamp
+    created_num = as.numeric(created),
+    created_z = as.numeric(scale(created_num)),
+
+    # Optional predictors for later analysis
     log_context = log1p(context_length),
     log_max_tokens = log1p(tp.max_completion_tokens),
-    log_votes = log1p(vote_count),
-
-    # Convert release timestamp to numeric
-    created_num = as.numeric(created)
-  ) %>%
-  drop_na(
-    log2_price,
-    rating,
-    created_num,
-    log_context,
-    log_max_tokens,
-    log_votes,
-    organization
-  ) %>%
-  mutate(
-    rating_z = as.numeric(scale(rating)),
-    created_z = as.numeric(scale(created_num)),
-    log_context_z = as.numeric(scale(log_context)),
-    log_max_tokens_z = as.numeric(scale(log_max_tokens)),
-    log_votes_z = as.numeric(scale(log_votes))
+    log_votes = log1p(vote_count)
   )
 
+stopifnot(
+  nrow(model_data_unfiltered) == 92,
+  !anyNA(model_data_unfiltered[
+    c("rating", "log2_price",
+      "created_z", "organization")
+  ])
+)
 
-model_data_filtered <- merged_red_filtered %>%
-  mutate(
-    organization = factor(organization),
+# Create filtered dataset for supplementary analysis
+model_data_filtered <- model_data_unfiltered %>%
+  group_by(organization) %>%
+  filter(n() >= 5) %>%
+  ungroup() %>%
+  droplevels()
 
-    # Transform heavily right-skewed variables
-    log_context = log1p(context_length),
-    log_max_tokens = log1p(tp.max_completion_tokens),
-    log_votes = log1p(vote_count),
-
-    # Convert release timestamp to numeric
-    created_num = as.numeric(created)
-  ) %>%
-  drop_na(
-    log2_price,
-    rating,
-    created_num,
-    log_context,
-    log_max_tokens,
-    log_votes,
-    organization
-  ) %>%
-  mutate(
-    rating_z = as.numeric(scale(rating)),
-    created_z = as.numeric(scale(created_num)),
-    log_context_z = as.numeric(scale(log_context)),
-    log_max_tokens_z = as.numeric(scale(log_max_tokens)),
-    log_votes_z = as.numeric(scale(log_votes))
-  )
 ```
 
 ```{r}
-model_gmm_price_time <- lmer(
+model_lmm_price_time <- lmer(
   rating ~ log2_price + created_z +
     (1 | organization),
   data = model_data_unfiltered,
   REML = TRUE
 )
-summary(model_gmm_price_time)
+summary(model_lmm_price_time)
 
-model_gmm_filtered <- lmer(
-  log2_price ~
-    rating_z +
-    created_z +
-    log_context_z +
-    log_max_tokens_z ++
+
+model_lmm_filtered <- lmer(
+  rating ~ log2_price + created_z +
     (1 | organization),
   data = model_data_filtered,
   REML = TRUE
 )
 
+#summary(model_lmm_filtered)
+#The filtered model is more here for sensitivity analysis, so I'm not too concerned about all of its info
 
-summary(model_gmm_price_time)
+summary(model_lmm_price_time)
 print("====================================================")
-summary(model_gmm_filtered)
+fixef(model_lmm_price_time)
+fixef(model_lmm_filtered)
 ```
+```{r}
+model_data_unfiltered <- model_data_unfiltered %>%
+  group_by(organization) %>%
+  mutate(
+    price_between = mean(log2_price),
+    price_within = log2_price - price_between
+  ) %>%
+  ungroup()
+
+model_lmm_within_between <- lmer(
+  rating ~ price_within +
+    price_between +
+    created_z +
+    (1 | organization),
+  data = model_data_unfiltered,
+  REML = TRUE
+)
+
+summary(model_lmm_within_between)
+```
+
