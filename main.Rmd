@@ -22,6 +22,7 @@ knitr::opts_chunk$set(echo = TRUE)
 library(tidyverse)
 library(dplyr)
 library(lme4)
+library(brms)
 setwd("C:/Users/Billy/OneDrive/Documents/GitHub/AI-Price-and-coding-rating")
 ```
 
@@ -388,6 +389,15 @@ ggplot(merged_red, aes(x = log2_price, y = rating)) +
     x = "Log2 mixed price",
     y = "Arena coding rating"
   )
+ggplot(merged_red, aes(x = created, y = rating)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = TRUE) +
+  theme_minimal() +
+  labs(
+    title = "Relationship Between Token Price and Coding Rating",
+    x = "Log2 mixed price",
+    y = "Arena coding rating"
+  )
 ```
 
 ```{r price-rating-correlations}
@@ -517,11 +527,57 @@ Price slopes are expressed in rating points per doubling of the price measure us
 
 The variance inflation factor (VIF) measures how much the variance of an estimated regression coefficient is inflated by linear relationships among predictors. For a predictor $X_k$, it is defined as $1/(1-R_k^2)$, where $R_k^2$ is obtained by regressing that predictor on the remaining predictors. Values near one indicate little inflation.
 
-```{r variance-inflation-factors}
+```{r extended-regression-comparison}
+anova(model_rating_and_time, model_mult_rating_creationdate)
+```
+Adding max completion tokens and context length doesn't produce a significant p-value in our F-test. So, for simplicity's sake, we can move on with the simpler model of using only created and price.
+
+
+```{r performance-assumption-graphs}
+plot(model_rating_and_time)
+
+```
+When plotting the residual data, two main things stand out. Firstly, the Q-Q Plot suggests that the residuals may have a strong left-tail. Secondly, the residuals vs fitted graph seems to show some nonlinearity. 
+
+```{r performance-assumption-tests}
 car::vif(model_mult_rating_creationdate) # No sign of high multicollinearity
+
+shapiro.test(model_rating_and_time$residuals)
 ```
 
 The VIFs for the extended model range from approximately 1.13 to 1.78, providing no indication of substantial multicollinearity in this specification. This is a preliminary check only; residual linearity, constant variance, distributional assumptions, influential observations and dependence remain separate issues.
+
+```{r}
+#polynomialmodel <- lm(
+#  rating ~ created + poly(log2_price,2),
+#  data = merged_red)
+#plot(polynomialmodel)
+#Creating a polynomial model did not fix the non-linearity observed.
+#Furthermore, it weakens the interpretability.
+
+
+#nonlogmod <- lm(
+#  rating ~ created + mixed_price,
+#  data = merged_red
+#)
+#plot(nonlogmod)
+#summary(nonlogmod)
+#This model may have slightly reduced nonlinearity, but didn't solve the skew issue
+
+mod_no_outliers <- lm(
+  rating ~ created + log2_price,
+  data = merged_red[-c(83, 82, 86), ]
+)
+summary(mod_no_outliers)
+plot(mod_no_outliers)
+shapiro.test(mod_no_outliers$residuals)
+lmtest::bptest(mod_no_outliers)
+```
+Nonlinearity appears reduced in the residuals graph. Heteroscedasticity and
+Non-normality are no longer a significant problem. So, what are these three influential and poor-fitting samples that were removed?
+```{r}
+merged_red[c(83, 82, 86), ]
+```
 
 # Developer-level exploration
 
@@ -853,7 +909,77 @@ The intercept is the expected rating for a developer whose geometric mean mixed 
 
 Both models use all 92 observations across 21 developers. Their price and listing-time results are broadly consistent, while the decomposition makes the level of the price association explicit. The REML criteria printed by the two summaries (925.4 and 919.7) should not be used for a formal comparison of these different fixed-effect specifications: REML likelihoods are not directly comparable when fixed effects differ. A likelihood-ratio comparison of nested fixed-effect specifications would require maximum-likelihood fits to the same observations; that comparison has not been performed here.
 
-# Summary and scope of the current results
+
+```{r bayesian-data-preparation}
+model_data_bayesian <- model_data_unfiltered %>%
+  mutate(
+    rating_se = sqrt(variance)
+  )
+
+stopifnot(
+  nrow(model_data_bayesian) == 92,
+  all(is.finite(model_data_bayesian$rating_se)),
+  all(model_data_bayesian$rating_se > 0)
+)
+
+summary(model_data_bayesian$rating_se)
+```
+
+```{r bayesian-model-formula}
+bayesian_formula <- bf(
+  rating | se(rating_se, sigma = TRUE) ~
+    price_within +
+    price_between +
+    created_z +
+    (1 | organization)
+)
+```
+
+```{r bayesian-priors}
+bayesian_priors <- c(
+  prior(normal(1400, 200), class = Intercept),
+
+  prior(normal(0, 50), class = b,
+        coef = price_within),
+
+  prior(normal(0, 50), class = b,
+        coef = price_between),
+
+  prior(normal(0, 100), class = b,
+        coef = created_z),
+
+  prior(normal(0, 100), class = sd),
+
+  prior(normal(0, 100), class = sigma)
+)
+
+#get_prior(
+#  bayesian_formula,
+#  data = model_data_bayesian,
+#  family = gaussian()
+#)
+```
+```{r bayesian-hierarchical-model}
+model_bayesian_within_between <- brm(
+  formula = bayesian_formula,
+  data = model_data_bayesian,
+  family = gaussian(),
+  prior = bayesian_priors,
+
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 123,
+
+  control = list(adapt_delta = 0.95)
+)
+
+summary(model_bayesian_within_between)
+```
+
+
+# Summary and scope of the current results (OUTDATED)
 
 The main empirical finding is a positive association between API mixed token price and Arena coding rating that persists after adjustment for listing time and developer-level baseline differences. The unadjusted price slope is approximately 22.5 points per doubling, while the time-adjusted and developer-adjusted estimates are approximately 15 points. The within-between model indicates that this association is present both among models within developers and across developer-average prices.
 
