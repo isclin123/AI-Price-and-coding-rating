@@ -23,6 +23,7 @@ library(tidyverse)
 library(dplyr)
 library(lme4)
 library(brms)
+library(mgcv)
 setwd("C:/Users/Billy/OneDrive/Documents/GitHub/AI-Price-and-coding-rating")
 ```
 
@@ -564,10 +565,20 @@ The VIFs for the extended model range from approximately 1.13 to 1.78, providing
 #summary(nonlogmod)
 #This model may have slightly reduced nonlinearity, but didn't solve the skew issue
 
+excluded_ids <- c(
+  "meta-llama/llama-3.2-1b-instruct",
+  "meta-llama/llama-3.2-3b-instruct",
+  "cohere/command-r-plus-08-2024"
+)
+
+data_no_outliers <- merged_red %>%
+  filter(!id %in% excluded_ids)
+
 mod_no_outliers <- lm(
   rating ~ created + log2_price,
-  data = merged_red[-c(83, 82, 86), ]
+  data = data_no_outliers
 )
+
 summary(mod_no_outliers)
 plot(mod_no_outliers)
 shapiro.test(mod_no_outliers$residuals)
@@ -882,7 +893,55 @@ model_lmm_within_between <- lmer(
 
 summary(model_lmm_within_between)
 ```
+```{r}
+lmm_diagnostics <- model_data_unfiltered %>%
+  mutate(
+    fitted_rating = fitted(model_lmm_within_between),
+    residual = residuals(model_lmm_within_between),
+    std_residual = residual /
+      sigma(model_lmm_within_between)
+  )
 
+old_par <- par(mfrow = c(2, 2))
+
+plot(
+  lmm_diagnostics$fitted_rating,
+  lmm_diagnostics$std_residual,
+  xlab = "Fitted rating",
+  ylab = "Standardized residual",
+  main = "Residuals vs Fitted"
+)
+abline(h = 0, col = "red", lty = 2)
+
+qqnorm(
+  lmm_diagnostics$std_residual,
+  main = "Residual Q-Q Plot"
+)
+qqline(lmm_diagnostics$std_residual, col = "red")
+
+plot(
+  lmm_diagnostics$log2_price,
+  lmm_diagnostics$std_residual,
+  xlab = "Log2 mixed price",
+  ylab = "Standardized residual",
+  main = "Residuals vs Price"
+)
+abline(h = 0, col = "red", lty = 2)
+
+plot(
+  lmm_diagnostics$created_z,
+  lmm_diagnostics$std_residual,
+  xlab = "Standardized listing time",
+  ylab = "Standardized residual",
+  main = "Residuals vs Time"
+)
+abline(h = 0, col = "red", lty = 2)
+
+par(old_par)
+
+isSingular(model_lmm_price_time)
+isSingular(model_lmm_within_between)
+```
 ## Interpreting the within-between results
 
 | Fixed effect | Estimate | Standard error |
@@ -909,6 +968,57 @@ The intercept is the expected rating for a developer whose geometric mean mixed 
 
 Both models use all 92 observations across 21 developers. Their price and listing-time results are broadly consistent, while the decomposition makes the level of the price association explicit. The REML criteria printed by the two summaries (925.4 and 919.7) should not be used for a formal comparison of these different fixed-effect specifications: REML likelihoods are not directly comparable when fixed effects differ. A likelihood-ratio comparison of nested fixed-effect specifications would require maximum-likelihood fits to the same observations; that comparison has not been performed here.
 
+```{r}
+sensitivity_groups <- list(
+  "Full sample" = character(0),
+
+  "Exclude Llama 3.2" = c(
+    "meta-llama/llama-3.2-1b-instruct",
+    "meta-llama/llama-3.2-3b-instruct"
+  ),
+
+  "Exclude OLS outliers" = c(
+    "meta-llama/llama-3.2-1b-instruct",
+    "meta-llama/llama-3.2-3b-instruct",
+    "cohere/command-r-plus-08-2024"
+  )
+)
+
+outlier_sensitivity <- imap_dfr(
+  sensitivity_groups,
+  function(excluded, scenario) {
+
+    sensitivity_data <- model_data_unfiltered %>%
+      filter(!id %in% excluded) %>%
+      group_by(organization) %>%
+      mutate(
+        price_between = mean(log2_price),
+        price_within = log2_price - price_between
+      ) %>%
+      ungroup()
+
+    model <- lmer(
+      rating ~ price_within +
+        price_between +
+        created_z +
+        (1 | organization),
+      data = sensitivity_data,
+      REML = TRUE
+    )
+
+    tibble(
+      scenario = scenario,
+      n = nobs(model),
+      within = unname(fixef(model)["price_within"]),
+      between = unname(fixef(model)["price_between"]),
+      time = unname(fixef(model)["created_z"]),
+      residual_sd = sigma(model)
+    )
+  }
+)
+
+outlier_sensitivity
+```
 
 ```{r bayesian-data-preparation}
 model_data_bayesian <- model_data_unfiltered %>%
@@ -959,6 +1069,7 @@ bayesian_priors <- c(
 #  family = gaussian()
 #)
 ```
+
 ```{r bayesian-hierarchical-model}
 model_bayesian_within_between <- brm(
   formula = bayesian_formula,
@@ -977,7 +1088,159 @@ model_bayesian_within_between <- brm(
 
 summary(model_bayesian_within_between)
 ```
+```{r bayesian-convergence-diagnostics}
+plot(model_bayesian_within_between)
 
+fixef(model_lmm_within_between)
+
+fixef(model_bayesian_within_between)
+```
+```{r posterior-checks-2}
+# Check for divergent transitions (should be 0)
+sampler_diagnostics <- nuts_params(
+  model_bayesian_within_between
+)
+
+sum(
+  sampler_diagnostics$Parameter == "divergent__" &
+  sampler_diagnostics$Value == 1
+)
+
+# Posterior predictive check
+pp_check(
+  model_bayesian_within_between,
+  type = "dens_overlay",
+  ndraws = 50
+)
+```
+
+```{r within-between-difference-prost-prob}
+posterior_draws <- posterior::as_draws_df(
+  model_bayesian_within_between
+)
+
+price_difference <-
+  posterior_draws$b_price_between -
+  posterior_draws$b_price_within
+
+hist(
+  price_difference,
+  breaks = 40,
+  main = "Posterior Difference in Price Effects",
+  xlab = "Between-developer minus within-developer coefficient"
+)
+
+abline(v = 0, col = "red", lty = 2)
+
+quantile(price_difference, c(0.025, 0.5, 0.975))
+```
+
+```{r gam-initialization}
+gam_linear <- gam(
+  rating ~ log2_price +
+    created_z +
+    s(organization, bs = "re"),
+  data = model_data_unfiltered,
+  method = "ML"
+)
+gam_price <- gam(
+  rating ~ s(log2_price, k = 5) +
+    created_z +
+    s(organization, bs = "re"),
+  data = model_data_unfiltered,
+  method = "ML"
+)
+gam_time <- gam(
+  rating ~ log2_price +
+    s(created_z, k = 5) +
+    s(organization, bs = "re"),
+  data = model_data_unfiltered,
+  method = "ML"
+)
+gam_both <- gam(
+  rating ~ s(log2_price, k = 5) +
+    s(created_z, k = 5) +
+    s(organization, bs = "re"),
+  data = model_data_unfiltered,
+  method = "ML"
+)
+summary(gam_both)
+#Does allowing listing time to be nonlinear change our estimated price coefficient?
+cbind(
+  Linear_LMM = fixef(model_lmm_price_time)["log2_price"],
+  Linear_GAM = coef(gam_linear)["log2_price"],
+  Nonlinear_Time_GAM = coef(gam_time)["log2_price"]
+)
+```
+
+```{r gam-performance}
+AIC(
+  gam_linear,
+  gam_price,
+  gam_time,
+  gam_both
+)
+
+gam_models <- list(
+  Linear = gam_linear,
+  Nonlinear_Price = gam_price,
+  Nonlinear_Time = gam_time,
+  Nonlinear_Both = gam_both
+)
+
+gam_comparison <- imap_dfr(
+  gam_models,
+  function(fit, name) {
+    tibble(
+      model = name,
+      AIC = AIC(fit),
+      BIC = BIC(fit),
+      adjusted_r2 = summary(fit)$r.sq,
+      deviance_explained = summary(fit)$dev.expl,
+      residual_sd = sqrt(summary(fit)$scale)
+    )
+  }
+) %>%
+  mutate(delta_AIC = AIC - min(AIC)) %>%
+  arrange(AIC)
+
+gam_comparison
+
+```
+Adding nonlinearity to price doesn't change much, so let's just plot gam_time
+```{r gam-plot}
+plot(
+  gam_time,
+  select = 1,
+  shade = TRUE,
+  residuals = TRUE,
+  main = "Nonlinear Effect of Listing Time",
+  xlab = "Standardized listing time",
+  ylab = "Partial effect on coding rating"
+)
+gam.check(gam_time)
+```
+```{r checking-outlier-stability}
+gam_sensitivity_data <- model_data_unfiltered %>%
+  filter(!id %in% c(
+    "meta-llama/llama-3.2-1b-instruct",
+    "meta-llama/llama-3.2-3b-instruct"
+  ))
+
+gam_linear_no_llama <- update(
+  gam_linear,
+  data = gam_sensitivity_data
+)
+
+gam_time_no_llama <- update(
+  gam_time,
+  data = gam_sensitivity_data
+)
+
+AIC(gam_linear_no_llama, gam_time_no_llama)
+
+summary(gam_time_no_llama)
+```
 
 # Summary and scope of the current results (OUTDATED)
 
