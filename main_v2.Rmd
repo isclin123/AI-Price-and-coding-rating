@@ -1715,6 +1715,195 @@ ggplot(
     y = "Predicted rating"
   )
 ```
+#Finding most price-efficient models using Pareto frontier
+```{r}
+pareto_data <- merged_red
+
+stopifnot(
+  all(is.finite(pareto_data$mixed_price)),
+  all(is.finite(pareto_data$rating))
+)
+
+pareto_data$pareto <- vapply(
+  seq_len(nrow(pareto_data)),
+  function(i) {
+
+    p <- pareto_data$mixed_price
+    r <- pareto_data$rating
+
+    # Check whether another model dominates model i
+    dominated <- any(
+      p <= p[i] &
+      r >= r[i] &
+      (p < p[i] | r > r[i])
+    )
+
+    !dominated
+  },
+  logical(1)
+)
+
+pareto_models <- pareto_data %>%
+  filter(pareto) %>%
+  arrange(mixed_price) %>%
+  mutate(frontier_id = row_number())
+
+pareto_models %>%
+  select(
+    frontier_id,
+    model_name,
+    organization,
+    input_price,
+    output_price,
+    mixed_price,
+    rating,
+    rating_lower,
+    rating_upper
+  )
+
+pareto_data %>%
+  summarise(
+    total_models = n(),
+    efficient_models = sum(pareto),
+    dominated_models = sum(!pareto),
+    efficient_pct = 100 * mean(pareto)
+  )
+
+ggplot(
+  pareto_data,
+  aes(x = mixed_price, y = rating)
+) +
+  geom_point(
+    color = "grey60",
+    alpha = 0.6
+  ) +
+  geom_step(
+    data = pareto_models,
+    color = "darkgreen",
+    linewidth = 0.8,
+    linetype = "dashed"
+  ) +
+  geom_point(
+    data = pareto_models,
+    color = "darkgreen",
+    size = 3
+  ) +
+  geom_text(
+    data = pareto_models,
+    aes(label = frontier_id),
+    color = "darkgreen",
+    vjust = -1,
+    size = 3.5
+  ) +
+  geom_errorbar(
+  data = pareto_models,
+  aes(
+    ymin = rating_lower,
+    ymax = rating_upper
+  ),
+  width = 0,
+  color = "darkgreen",
+  alpha = 0.7
+) +
+  scale_x_log10(
+    labels = scales::label_dollar()
+  ) +
+  theme_minimal() +
+  labs(
+    title = "Price-Performance Pareto Frontier",
+    subtitle = "Minimizing token price while maximizing coding rating",
+    x = "Mixed Price ($ per Million Tokens)",
+    y = "Arena Coding Rating"
+  )
+```
+
+
+```{r}
+pareto_tradeoffs <- pareto_models %>%
+  mutate(
+    additional_price = mixed_price - lag(mixed_price),
+    additional_rating = rating - lag(rating),
+
+    price_multiplier = mixed_price / lag(mixed_price),
+
+    rating_gain_per_dollar = if_else(
+      additional_price > 0,
+      additional_rating / additional_price,
+      NA_real_
+    )
+  ) %>%
+  select(
+    frontier_id,
+    model_name,
+    mixed_price,
+    rating,
+    additional_price,
+    additional_rating,
+    price_multiplier,
+    rating_gain_per_dollar
+  )
+
+pareto_tradeoffs
+```
+
+#Analysis of different ratings systems
+```{r}
+# Retain ratings in every category for our matched models
+ratings_long <- rating_data %>%
+  semi_join(merged_red, by = "modelname") %>%
+  select(modelname, category, rating)
+
+# Verify uniqueness of model-category combinations
+stopifnot(
+  !anyDuplicated(ratings_long[c("modelname", "category")])
+)
+
+# Convert rating categories into individual columns
+ratings_wide <- ratings_long %>%
+  pivot_wider(
+    names_from = category,
+    values_from = rating,
+    names_prefix = "rating_"
+  )
+
+# Attach all rating categories to the analytical dataset
+merged_all_ratings <- merged_red %>%
+  left_join(
+    ratings_wide,
+    by = "modelname",
+    relationship = "one-to-one"
+  )
+
+glimpse(merged_all_ratings)
+```
+```{r}
+rating_cols <- setdiff(
+  names(ratings_wide),
+  "modelname"
+)
+
+rating_coverage <- merged_all_ratings %>%
+  summarise(
+    across(
+      all_of(rating_cols),
+      ~ sum(!is.na(.x))
+    )
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "category",
+    values_to = "n_available"
+  ) %>%
+  mutate(
+    pct_available = 100 * n_available / nrow(merged_all_ratings)
+  ) %>%
+  arrange(desc(n_available))
+
+rating_coverage
+
+
+```
+
 # Summary and scope of the current results
 
 ## Main findings
