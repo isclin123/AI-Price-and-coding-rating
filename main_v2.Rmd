@@ -1899,11 +1899,150 @@ rating_coverage <- merged_all_ratings %>%
   ) %>%
   arrange(desc(n_available))
 
-rating_coverage
+pca_cols <- paste0("rating_", c(
+  "coding",
+  "creative_writing",
+  "english",
+  "hard_prompts",
+  "industry_business_and_management_and_financial_operations",
+  "industry_entertainment_and_sports_and_media",
+  "industry_life_and_physical_and_social_science",
+  "industry_medicine_and_healthcare",
+  "industry_software_and_it_services",
+  "industry_writing_and_literature_and_language",
+  "instruction_following",
+  "longer_query",
+  "multi_turn",
+  "non_english",
+  "industry_legal_and_government",
+  "math"
+))
 
+pca_data <- merged_all_ratings %>%
+  select(
+    id,
+    model_name,
+    organization,
+    mixed_price,
+    log2_price,
+    created,
+    all_of(pca_cols)
+  ) %>%
+  drop_na(all_of(pca_cols))
+
+dim(pca_data)
+
+```
+Correlation Matrix
+```{r}
+pca_cor_matrix <- pca_data %>%
+  select(all_of(pca_cols)) %>%
+  cor()
+
+# Shorten labels for readability
+colnames(pca_cor_matrix) <- colnames(pca_cor_matrix) %>%
+  str_remove("^rating_") %>%
+  str_remove("^industry_")
+
+rownames(pca_cor_matrix) <- colnames(pca_cor_matrix)
+
+corrplot::corrplot(
+  pca_cor_matrix,
+  method = "color",
+  order = "hclust",
+  tl.cex = 0.7,
+  tl.col = "black",
+  addrect = 4
+)
 
 ```
 
+```{r}
+rating_matrix <- pca_data %>%
+  select(all_of(pca_cols))
+
+pca_general <- prcomp(
+  rating_matrix,
+  center = TRUE,
+  scale. = TRUE
+)
+
+summary(pca_general)
+round(pca_general$rotation[, 1:5], 3)
+```
+
+```{r}
+pca_scores <- pca_data %>%
+  mutate(
+    PC1 = -pca_general$x[, 1],
+    PC2 = pca_general$x[, 2],
+    PC3 = pca_general$x[, 3]
+  )
+large_orgs <- pca_scores %>%
+  count(organization) %>%
+  filter(n >= 5) %>%
+  pull(organization)
+
+pca_scores <- pca_scores %>%
+  mutate(
+    org_group = if_else(
+      organization %in% large_orgs,
+      as.character(organization),
+      "Other"
+    )
+  )
+
+ggplot(pca_scores, aes(x = PC1, y = PC2)) +
+  geom_point(
+    data = filter(pca_scores, org_group == "Other"),
+    color = "grey80",
+    size = 2
+  ) +
+  geom_point(
+    data = filter(pca_scores, org_group != "Other"),
+    aes(color = org_group),
+    size = 3,
+    alpha = 0.85
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  theme_minimal() +
+  labs(
+    title = "Principal Component Analysis of Arena Ratings",
+    subtitle = "Developers with at least five observations highlighted",
+    x = "PC1: General Performance (97.91%)",
+    y = "PC2: Technical vs. Creative (0.99%)",
+    color = "Developer"
+  )
+```
+```{r}
+pca_loadings <- as.data.frame(pca_general$rotation) %>%
+  tibble::rownames_to_column("category") %>%
+  mutate(
+    category = str_remove(category, "^rating_"),
+    category = str_remove(category, "^industry_"),
+    category = str_replace_all(category, "_", " "),
+    category = str_to_title(category)
+  )
+
+ggplot(pca_loadings, aes(
+  x = reorder(category, PC2),
+  y = PC2,
+  fill = PC2 > 0
+)) +
+  geom_col() +
+  geom_hline(yintercept = 0, color = "black") +
+  coord_flip() +
+  scale_fill_manual(values = c("steelblue", "darkorange")) +
+  theme_minimal() +
+  theme(legend.position = "none") +
+  labs(
+    title = "PC2 Loadings",
+    subtitle = "Technical vs. Creative Performance (0.99% of Variance)",
+    x = NULL,
+    y = "Principal Component Loading"
+  )
+```
 # Summary and scope of the current results
 
 ## Main findings
